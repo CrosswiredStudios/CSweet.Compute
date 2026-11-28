@@ -14,6 +14,7 @@ public sealed record ComputeEvidenceArchive(string SourceCommitSha, string Build
     public const int LegacyInlineMaximumBytes = 4 * 1024 * 1024;
     /// <summary>Staged upload part size. A multiple of <see cref="PageBytes"/>.</summary>
     public const int PartBytes = 1024 * 1024;
+    public const string Feature = "browser-evidence-archive-v1";
     public const int PageBytes = 64 * 1024;
     [System.Text.Json.Serialization.JsonIgnore]
     public int PartCount => (int)((Length + (long)PartBytes - 1) / PartBytes);
