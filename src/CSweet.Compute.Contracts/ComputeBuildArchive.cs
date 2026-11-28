@@ -9,6 +9,7 @@ public sealed record ComputeBuildArchive(string SourceCommitSha, string BuildSha
 {
     public const int MaximumBytes = 16 * 1024 * 1024;
     public const int PartBytes = 64 * 1024;
+    public const string Feature = "browser-build-archive-v1";
     public const string SchemaId = "compute.build-input-part.v1";
     public ComputeBuildArchive Validate()
     {
