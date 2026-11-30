@@ -5,7 +5,12 @@ using CSweet.Domain.Compute;
 
 namespace CSweet.Compute.Runtime;
 
-public sealed record ComputeProviderEnrollment(Guid OrganizationId, Guid NodeId, string ProviderId, ComputeSigningIdentity ControlPlaneKey);
+public sealed record ComputeProviderEnrollment(Guid OrganizationId, Guid NodeId, string ProviderId, ComputeSigningIdentity ControlPlaneKey)
+{
+    public bool SharedOffice { get; init; }
+    internal bool AcceptsBusiness(Guid business) => business != Guid.Empty &&
+        (business == OrganizationId || SharedOffice && ProviderId is ("office-hyperv" or "office-apple-virtualization"));
+}
 
 /// <summary>Can only be constructed by the privileged runtime's verifier.</summary>
 public sealed class VerifiedComputeDispatch
@@ -39,7 +44,7 @@ public sealed class ComputeDispatchVerifier(ComputeProviderEnrollment enrollment
             var now = clock.GetUtcNow();
             if (claim.DispatchId == Guid.Empty || claim.OperationId == Guid.Empty || claim.EnvironmentId == Guid.Empty ||
                 claim.InstallationId == Guid.Empty || claim.OrganizationId == Guid.Empty || claim.NodeId == Guid.Empty || claim.Generation < 1 ||
-                claim.OrganizationId != enrollment.OrganizationId || claim.NodeId != enrollment.NodeId || claim.ProviderId != enrollment.ProviderId ||
+                !enrollment.AcceptsBusiness(claim.OrganizationId) || claim.NodeId != enrollment.NodeId || claim.ProviderId != enrollment.ProviderId ||
                 capabilities.ProviderId != enrollment.ProviderId || claim.IssuedAt > now.AddSeconds(5) || claim.ExpiresAt <= now ||
                 claim.ExpiresAt <= claim.IssuedAt || claim.ExpiresAt - claim.IssuedAt > TimeSpan.FromMinutes(1) || !Enum.IsDefined(claim.Mode) ||
                 claim.Action is not (InfrastructureActions.Provision or InfrastructureActions.Start or InfrastructureActions.Stop or

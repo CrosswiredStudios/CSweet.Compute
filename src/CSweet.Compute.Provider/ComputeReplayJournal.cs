@@ -54,6 +54,14 @@ public sealed partial class ComputeReplayJournal
         if (File.Exists(StatePath))
         {
             var state = await ReadAsync(token);
+            if (enrollment.SharedOffice && state.OrganizationId != Guid.Empty)
+            {
+                // Stamp legacy environment ownership before switching the shared journal format.
+                foreach (var environment in state.Environments.Values)
+                    environment.OrganizationId = state.OrganizationId;
+                state.OrganizationId = Guid.Empty;
+                await WriteAsync(state, token);
+            }
             if (confirmStopped == null) return;
             var changed = false;
             foreach (var (id, environment) in state.Environments)
@@ -75,7 +83,7 @@ public sealed partial class ComputeReplayJournal
         // A missing state file in a previously initialized directory is not a fresh install.
         if (Directory.EnumerateFileSystemEntries(directory).Any(x => Path.GetFileName(x) != "journal.lock"))
             throw new InvalidDataException("Compute history is missing; initialization cannot discard prior state.");
-        await WriteAsync(new JournalState { NodeId = enrollment.NodeId, OrganizationId = enrollment.OrganizationId, ProviderId = enrollment.ProviderId }, token);
+        await WriteAsync(new JournalState { NodeId = enrollment.NodeId, OrganizationId = enrollment.SharedOffice ? Guid.Empty : enrollment.OrganizationId, ProviderId = enrollment.ProviderId }, token);
         var marker = Path.Combine(directory, "initialized");
         await using var stream = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
         await stream.WriteAsync(new byte[] { 1 }, token); stream.Flush(true);
@@ -85,8 +93,7 @@ public sealed partial class ComputeReplayJournal
     /// Existing physical authority or pending evidence is never carried across organizations.</summary>
     public async Task RebindEmptyEnrollmentAsync(ComputeProviderEnrollment replacement, CancellationToken token)
     {
-        if (replacement.NodeId != enrollment.NodeId || replacement.ProviderId != enrollment.ProviderId)
-            throw new UnauthorizedAccessException("Provider recovery cannot change the protected node identity.");
+        ValidateRebind(replacement);
         await using var held = await LockAsync(token);
         var state = await ReadAsync(token);
         if (state.Environments.Count != 0 || state.ResultOutbox.Count != 0 || state.MaintenanceOutbox.Count != 0)
@@ -100,8 +107,7 @@ public sealed partial class ComputeReplayJournal
     public async Task RebindRetiredEnrollmentAsync(ComputeProviderEnrollment replacement,
         Func<ComputePhysicalReservation, CancellationToken, Task<bool>> retire, CancellationToken token)
     {
-        if (replacement.NodeId != enrollment.NodeId || replacement.ProviderId != enrollment.ProviderId)
-            throw new UnauthorizedAccessException("Provider recovery cannot change the protected node identity.");
+        ValidateRebind(replacement);
         ArgumentNullException.ThrowIfNull(retire);
         await using var held = await LockAsync(token);
         var state = await ReadAsync(token);
@@ -139,6 +145,13 @@ public sealed partial class ComputeReplayJournal
         }, CancellationToken.None);
     }
 
+    private void ValidateRebind(ComputeProviderEnrollment replacement)
+    {
+        if (enrollment.SharedOffice || replacement.SharedOffice || replacement.OrganizationId == Guid.Empty ||
+            replacement.NodeId != enrollment.NodeId || replacement.ProviderId != enrollment.ProviderId)
+            throw new UnauthorizedAccessException("Reassignment requires single-business enrollments on the same provider.");
+    }
+
     public Task<T> RunAsync<T>(VerifiedComputeDispatch dispatch,
         Func<ComputeJournalDecision, CancellationToken, Task<T>> effect, CancellationToken token) =>
         RunPhysicalAsync(dispatch, async (decision, resourceId, cancellation) =>
@@ -150,17 +163,18 @@ public sealed partial class ComputeReplayJournal
     {
         await using var held = await LockAsync(token);
         var claim = dispatch.Authorization;
-        if (claim.ExpiresAt <= clock.GetUtcNow() || claim.NodeId != enrollment.NodeId || claim.OrganizationId != enrollment.OrganizationId ||
+        if (claim.ExpiresAt <= clock.GetUtcNow() || claim.NodeId != enrollment.NodeId || !enrollment.AcceptsBusiness(claim.OrganizationId) ||
             claim.ProviderId != enrollment.ProviderId) throw new UnauthorizedAccessException("The dispatch expired or belongs to another provider.");
         var state = await ReadAsync(token);
         if (!state.Environments.TryGetValue(claim.EnvironmentId, out var environment))
         {
             state.Environments.Add(claim.EnvironmentId, environment = new()
             {
-                InstallationId = claim.InstallationId, SpecificationDigest = claim.SpecificationDigest, Stopped = false
+                OrganizationId = claim.OrganizationId, InstallationId = claim.InstallationId, SpecificationDigest = claim.SpecificationDigest, Stopped = false
             });
         }
-        if (environment.InstallationId != claim.InstallationId || environment.SpecificationDigest != claim.SpecificationDigest ||
+        if ((environment.OrganizationId ?? state.OrganizationId) != claim.OrganizationId ||
+            environment.InstallationId != claim.InstallationId || environment.SpecificationDigest != claim.SpecificationDigest ||
             claim.Generation < environment.Generation ||
             environment.ResourceId is not null && claim.ResourceId is not null && environment.ResourceId != claim.ResourceId ||
             claim.Generation == environment.Generation && environment.CurrentOperationId != claim.OperationId ||
@@ -263,7 +277,7 @@ public sealed partial class ComputeReplayJournal
         if (!state.Environments.TryGetValue(environmentId, out var environment) || environment.Reservation is not { } lease ||
             !lease.LeaseExpired && lease.LeaseExpiresAt > clock.GetUtcNow()) return false;
         var action = lease.Persistence == ComputePersistence.Persistent ? InfrastructureActions.Stop : InfrastructureActions.Destroy;
-        var authority = new ComputeLeaseEnforcement(enrollment.NodeId, enrollment.OrganizationId, enrollment.ProviderId,
+        var authority = new ComputeLeaseEnforcement(enrollment.NodeId, environment.OrganizationId ?? state.OrganizationId, enrollment.ProviderId,
             environmentId, environment.InstallationId, environment.Generation, environment.ResourceId, action, lease.LeaseExpiresAt);
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
@@ -331,7 +345,7 @@ public sealed partial class ComputeReplayJournal
         ComputeMaintenancePhase phase, bool confirmed, string? failureCode)
     {
         var lease = environment.Reservation!;
-        var evidence = new ComputeMaintenanceEvent(Guid.NewGuid(), enrollment.NodeId, enrollment.OrganizationId, enrollment.ProviderId,
+        var evidence = new ComputeMaintenanceEvent(Guid.NewGuid(), enrollment.NodeId, environment.OrganizationId ?? state.OrganizationId, enrollment.ProviderId,
             environmentId, environment.InstallationId, lease.ProvisionOperationId, environment.Generation, environment.SpecificationDigest,
             environment.ResourceId, lease.Persistence, lease.LeaseExpiresAt, action, lease.EnforcementAttempts, phase, confirmed,
             failureCode, lease.ProvisionGrants, clock.GetUtcNow());
@@ -395,15 +409,19 @@ public sealed partial class ComputeReplayJournal
             throw new InvalidDataException("Protected compute history is missing or oversized; refusing to reset it.");
         var envelope = JsonSerializer.Deserialize<JournalEnvelope>(await File.ReadAllTextAsync(StatePath, token), ComputeProtocol.Json)
             ?? throw new InvalidDataException("Protected compute history is corrupt.");
-        if (envelope.Version != 4 || envelope.StateJson is null || envelope.Digest != ComputeProtocol.Digest(envelope.StateJson))
+        if ((envelope.Version != 4 && !(enrollment.SharedOffice && envelope.Version == 5)) ||
+            envelope.StateJson is null || envelope.Digest != ComputeProtocol.Digest(envelope.StateJson))
             throw new InvalidDataException("Protected compute history failed integrity validation.");
         var state = JsonSerializer.Deserialize<JournalState>(envelope.StateJson, ComputeProtocol.Json);
-        if (state is null || state.NodeId != enrollment.NodeId || state.OrganizationId != enrollment.OrganizationId ||
+        if (state is null || state.NodeId != enrollment.NodeId ||
+            (envelope.Version == 5 ? state.OrganizationId != Guid.Empty : state.OrganizationId != enrollment.OrganizationId) ||
             state.ProviderId != enrollment.ProviderId || state.Environments is null || state.MaintenanceOutbox is null || state.ResultOutbox is null)
             throw new InvalidDataException("Protected compute history belongs to another enrollment or is invalid.");
         foreach (var environment in state.Environments.Values)
         {
-            if (environment is null || environment.Operations is null ||
+            if (environment is null || !enrollment.AcceptsBusiness(environment.OrganizationId ?? state.OrganizationId) ||
+                (state.OrganizationId != Guid.Empty && environment.OrganizationId.HasValue && environment.OrganizationId != state.OrganizationId) ||
+                environment.Operations is null ||
                 environment.ResourceId is { } resourceId && (!ValidResourceId(resourceId) || environment.Reservation is null) ||
                 environment.Reservation is { } reservation && (reservation.Resources is not { IsValid: true } ||
                     !Enum.IsDefined(reservation.Persistence) || reservation.LeaseExpiresAt == default || reservation.ProvisionOperationId == Guid.Empty ||
@@ -424,7 +442,7 @@ public sealed partial class ComputeReplayJournal
         verifyProtectedPath(directory);
         if (File.Exists(StatePath)) verifyProtectedPath(StatePath);
         var json = JsonSerializer.Serialize(state, ComputeProtocol.Json);
-        var envelope = new JournalEnvelope(4, json, ComputeProtocol.Digest(json));
+        var envelope = new JournalEnvelope(enrollment.SharedOffice && state.OrganizationId == Guid.Empty ? 5 : 4, json, ComputeProtocol.Digest(json));
         var temporary = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
@@ -496,6 +514,7 @@ public sealed partial class ComputeReplayJournal
     }
     private sealed class EnvironmentHistory
     {
+        public Guid? OrganizationId { get; set; }
         public Guid InstallationId { get; set; }
         public string SpecificationDigest { get; set; } = "";
         public long Generation { get; set; }

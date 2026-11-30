@@ -69,8 +69,8 @@ public sealed partial class ComputeReplayJournal
         foreach (var (id, row) in state.ResultOutbox)
         {
             if (row?.Result is not { } result || id != result.OperationId || result.NodeId != enrollment.NodeId ||
-                result.OrganizationId != enrollment.OrganizationId || result.ProviderId != enrollment.ProviderId ||
-                !state.Environments.TryGetValue(result.EnvironmentId, out var environment) ||
+                result.ProviderId != enrollment.ProviderId || !state.Environments.TryGetValue(result.EnvironmentId, out var environment) ||
+                result.OrganizationId != (environment.OrganizationId ?? state.OrganizationId) ||
                 result.InstallationId != environment.InstallationId || result.SpecificationDigest != environment.SpecificationDigest ||
                 !environment.Operations.TryGetValue(id, out var operation) || result.Sequence < 1 ||
                 result.Sequence != operation.LastResultSequence || result.Generation != operation.Generation || result.Action != operation.Action ||
