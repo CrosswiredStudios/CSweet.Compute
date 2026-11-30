@@ -9,14 +9,29 @@ namespace CSweet.Compute.Runtime;
 /// <summary>Public package ingress without a VM network adapter. Host bytes are bounded and verified, never extracted or executed.</summary>
 public static class ComputeNodeDependencyInstaller
 {
-    public static async Task<ComputeWorkloadResult> ExecuteAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
+    public static Task<ComputeWorkloadResult> ExecuteAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
         Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize, CancellationToken token,
+        Func<Uri, CancellationToken, Task<byte[]>>? download = null) =>
+        ExecuteWithProgressAsync(input, command, operationId, connect, authorize, (_, _) => Task.FromResult(true), token, download);
+
+    public static async Task<ComputeWorkloadResult> ExecuteWithProgressAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
+        Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize,
+        Func<long, CancellationToken, Task<bool>> verifiedProgress, CancellationToken token,
         Func<Uri, CancellationToken, Task<byte[]>>? download = null)
     {
         var dependencies = input.Validate(); command = command.ValidateAndSnapshot("linux");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromMinutes(7));
         var ct = deadline.Token; long total = 0; var sequence = 0;
         using var http = download is null ? CreateClient() : null;
+        long highWater = 0;
+        async Task Progress(long verifiedBytes)
+        {
+            if (verifiedBytes <= highWater) return;
+            ct.ThrowIfCancellationRequested();
+            if (!await verifiedProgress(verifiedBytes, ct)) throw new UnauthorizedAccessException();
+            highWater = verifiedBytes;
+            deadline.CancelAfter(TimeSpan.FromMinutes(7));
+        }
         async Task<bool> Current() => await authorize(ct);
         async Task<ComputeGuestWireResult> Run(string script, int timeout = 30) => await ComputeGuestCommandClient.ExecuteAsync(connect,
             new(new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"npm:{operationId:N}:{sequence++}")).AsSpan(0, 16)),
@@ -57,15 +72,36 @@ public static class ComputeNodeDependencyInstaller
                 // A prior interrupted operation may already have transferred this exact tarball.
                 // Recheck its length and integrity under current authority before reusing any bytes.
                 if (Passed(await Run($"test -f {file} && test ! -L {file} && test \"$(stat -c %s {file})\" -eq {bytes.Length} && printf '%s  {file}\\n' '{sha}' | sha512sum -c -\n")))
+                {
+                    await Progress(total);
                     continue;
-                if (!Passed(await Run($"mkdir -p {dependencies.GuestDirectory}/packages\n: > {file}\n"))) return new(ErrorCode: "guest-unavailable");
-                for (var offset = 0; offset < bytes.Length; offset += 18000)
+                }
+                const int chunkSize = 18000;
+                // The guest may have lost its reply after writing a chunk. Trust only a prefix
+                // whose length and SHA-512 match the independently verified registry bytes.
+                var probe = await Run($"test ! -L {file} && test -f {file}\nsize=$(stat -c %s {file})\n" +
+                    $"test \"$size\" -gt 0 && test \"$size\" -lt {bytes.Length} || exit 1\n" +
+                    $"prefix=$((size / {chunkSize} * {chunkSize}))\nprintf '%s\\n' \"$prefix\"\nhead -c \"$prefix\" {file} | sha512sum\n");
+                var fields = Passed(probe) ? Encoding.ASCII.GetString(probe.StandardOutput).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) : [];
+                var offset = 0;
+                if (fields.Length == 3 && fields[2] == "-" && int.TryParse(fields[0], out var size) &&
+                    size > 0 && size < bytes.Length && size % chunkSize == 0 &&
+                    fields[1] == Convert.ToHexStringLower(SHA512.HashData(bytes.AsSpan(0, size))))
+                {
+                    offset = size;
+                    await Progress(total - bytes.Length + offset);
+                }
+                else if (!Passed(await Run($"mkdir -p {dependencies.GuestDirectory}/packages\ntest ! -L {file}\n: > {file}\n")))
+                    return new(ErrorCode: "guest-unavailable");
+                for (; offset < bytes.Length; offset += chunkSize)
                 {
                     // Bound the authority window during a large transfer as well as before each download.
                     if (offset % (18000 * 32) == 0 && !await Current()) return new(ErrorCode: "dependency-authority-denied");
-                    var count = Math.Min(18000, bytes.Length - offset);
-                    if (!Passed(await WriteChunk($"printf '%s' '{Convert.ToBase64String(bytes, offset, count)}' | base64 -d | dd of={file} bs=18000 seek={offset / 18000} conv=notrunc status=none\n")))
+                    var count = Math.Min(chunkSize, bytes.Length - offset);
+                    var hash = Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan(offset, count)));
+                    if (!Passed(await WriteChunk($"printf '%s' '{Convert.ToBase64String(bytes, offset, count)}' | base64 -d | dd of={file} bs=18000 seek={offset / 18000} conv=notrunc status=none\ntail -c {count} {file} | sha256sum | cut -d' ' -f1 | grep -Fx {hash}\n")))
                         return new(ErrorCode: "guest-unavailable");
+                    await Progress(total - bytes.Length + offset + count);
                 }
                 if (!Passed(await Run($"printf '%s  {file}\\n' '{sha}' | sha512sum -c -\n"))) return new(ErrorCode: "dependency-integrity-failed");
             }

@@ -18,6 +18,7 @@ public static class ComputeWorkTransport
 {
     public const string BuildInputPath = "/api/compute/providers/build-input";
     public const string PublicationAccessPath = "/api/compute/providers/publication-access";
+    public const string DependencyProgressPath = "/api/compute/providers/dependency-progress";
     public const string DependencyAccessPath = "/api/compute/providers/dependency-access";
     public const string DiscoveryPath = "/api/compute/providers/work";
     public const string ClaimPath = "/api/compute/providers/claims";

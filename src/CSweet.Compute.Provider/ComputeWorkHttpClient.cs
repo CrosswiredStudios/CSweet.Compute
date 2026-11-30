@@ -32,6 +32,14 @@ public sealed class ComputeWorkHttpClient : IDisposable
         if (permission?.OperationId != operationId) throw new IOException("Publication authorization did not match.");
         return permission.Allowed;
     }
+    public async Task<bool> ReportDependencyProgressAsync(Guid operationId, Guid dispatchId, int verifiedBytes, CancellationToken token)
+    {
+        if (verifiedBytes <= 0 || verifiedBytes > ComputeNodeDependencies.MaximumTotalBytes) throw new ArgumentOutOfRangeException(nameof(verifiedBytes));
+        var permission = await SendAsync<ComputePublicationPermission>(ComputeWorkTransport.DependencyProgressPath,
+            signer.Sign(operationId, inputOffset: verifiedBytes, dispatchId: dispatchId), false, token);
+        return permission?.OperationId == operationId && permission.Allowed;
+    }
+
     public async Task<byte[]> ReadBuildInputAsync(Guid operationId, Guid dispatchId, int offset, ComputeBuildArchive archive, CancellationToken token)
     {
         var page = await SendAsync<ComputeBuildInputPage>(ComputeWorkTransport.BuildInputPath,
