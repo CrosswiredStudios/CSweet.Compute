@@ -158,8 +158,12 @@ public sealed partial class ComputeReplayJournal
             new ComputePhysicalOutcome<T>(await effect(decision, cancellation), resourceId), token);
 
     /// <summary>The backend receives the protected resource identity; newly discovered identity is persisted before returning.</summary>
+    public Task<T> RunPhysicalAsync<T>(VerifiedComputeDispatch dispatch,
+        Func<ComputeJournalDecision, string?, CancellationToken, Task<ComputePhysicalOutcome<T>>> effect, CancellationToken token) =>
+        RunPhysicalAsync(dispatch, (decision, resource, _, ct) => effect(decision, resource, ct), token);
+
     public async Task<T> RunPhysicalAsync<T>(VerifiedComputeDispatch dispatch,
-        Func<ComputeJournalDecision, string?, CancellationToken, Task<ComputePhysicalOutcome<T>>> effect, CancellationToken token)
+        Func<ComputeJournalDecision, string?, Action<long>, CancellationToken, Task<ComputePhysicalOutcome<T>>> effect, CancellationToken token)
     {
         await using var held = await LockAsync(token);
         var claim = dispatch.Authorization;
@@ -215,13 +219,13 @@ public sealed partial class ComputeReplayJournal
         var admittedAt = clock.GetUtcNow();
         if (claim.ExpiresAt <= admittedAt) throw new UnauthorizedAccessException("The dispatch expired while recording its fence.");
         var executionDeadline = claim.ExpiresAt;
-        if (decision == ComputeJournalDecision.Execute && claim.Action == InfrastructureActions.Execute && dispatch.Workload?.NodeDependencies is not null)
+        var restoring = decision == ComputeJournalDecision.Execute && claim.Action == InfrastructureActions.Execute && dispatch.Workload?.NodeDependencies is not null;
+        if (restoring)
         {
             // The one-minute signature window admits this exact managed workload; it is not its setup budget.
             // Derive the bounded setup deadline only from signed terms, never beyond any grant or VM lease.
             // Normal commands and observation-only recovery retain their existing short deadline.
-            executionDeadline = claim.IssuedAt.AddMinutes(7);
-            if (executionDeadline > claim.EnvironmentLeaseExpiresAt) executionDeadline = claim.EnvironmentLeaseExpiresAt;
+            executionDeadline = claim.EnvironmentLeaseExpiresAt;
             foreach (var grant in claim.Grants) if (executionDeadline > grant.ExpiresAt) executionDeadline = grant.ExpiresAt;
         }
         if (claim.Action == InfrastructureActions.Execute && dispatch.Workload?.BuildArchive is not null)
@@ -232,10 +236,25 @@ public sealed partial class ComputeReplayJournal
         }
         var remaining = executionDeadline - admittedAt;
         if (remaining <= TimeSpan.Zero) throw new UnauthorizedAccessException("The compute execution window expired.");
-        using var deadline = new CancellationTokenSource(remaining, clock);
+        var idle = TimeSpan.FromMinutes(7);
+        var firstWindow = restoring ? claim.IssuedAt + idle - admittedAt : remaining;
+        if (firstWindow <= TimeSpan.Zero) throw new UnauthorizedAccessException("The restore admission window expired.");
+        using var deadline = new CancellationTokenSource(firstWindow < remaining ? firstWindow : remaining, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
         linked.Token.ThrowIfCancellationRequested();
-        var outcome = await effect(decision, environment.ResourceId, linked.Token);
+        long highWater = 0;
+        var expiresAt = admittedAt + (firstWindow < remaining ? firstWindow : remaining);
+        void RecordProgress(long verifiedBytes)
+        {
+            if (!restoring || verifiedBytes <= highWater || verifiedBytes > ComputeNodeDependencies.MaximumTotalBytes) return;
+            linked.Token.ThrowIfCancellationRequested();
+            var now = clock.GetUtcNow();
+            if (now >= expiresAt) throw new OperationCanceledException("Restore progress arrived after expiry.");
+            highWater = verifiedBytes;
+            expiresAt = now + idle < executionDeadline ? now + idle : executionDeadline;
+            deadline.CancelAfter(expiresAt - now);
+        }
+        var outcome = await effect(decision, environment.ResourceId, RecordProgress, linked.Token);
         if (outcome.ResourceId is { } resourceId)
         {
             if (!ValidResourceId(resourceId) || environment.Reservation is null ||
