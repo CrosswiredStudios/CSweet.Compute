@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="CSweet.UnitTests" />
+    <InternalsVisibleTo Include="CSweet.Compute.Tests" />
     <ProjectReference Include="../CSweet.Compute.Contracts/CSweet.Compute.Contracts.csproj" />
   </ItemGroup>
 </Project>
