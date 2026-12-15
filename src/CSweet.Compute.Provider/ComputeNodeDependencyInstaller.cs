@@ -14,10 +14,21 @@ public static class ComputeNodeDependencyInstaller
         Func<Uri, CancellationToken, Task<byte[]>>? download = null) =>
         ExecuteWithProgressAsync(input, command, operationId, connect, authorize, (_, _) => Task.FromResult(true), token, download);
 
-    public static async Task<ComputeWorkloadResult> ExecuteWithProgressAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
+    public static Task<ComputeWorkloadResult> ExecuteWithProgressAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
         Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize,
         Func<long, CancellationToken, Task<bool>> verifiedProgress, CancellationToken token,
-        Func<Uri, CancellationToken, Task<byte[]>>? download = null)
+        Func<Uri, CancellationToken, Task<byte[]>>? download = null) =>
+        ExecuteCoreAsync(input, command, operationId, connect, authorize, verifiedProgress, token, download, null);
+
+    public static Task<ComputeWorkloadResult> ExecuteWithProgressAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
+        Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize,
+        ComputeRestoreProgress reporter, CancellationToken token) =>
+        ExecuteCoreAsync(input, command, operationId, connect, authorize, reporter.AdvanceAsync, token, null, reporter);
+
+    private static async Task<ComputeWorkloadResult> ExecuteCoreAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
+        Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize,
+        Func<long, CancellationToken, Task<bool>> verifiedProgress, CancellationToken token,
+        Func<Uri, CancellationToken, Task<byte[]>>? download, ComputeRestoreProgress? reporter)
     {
         var dependencies = input.Validate(); command = command.ValidateAndSnapshot("linux");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token); deadline.CancelAfter(TimeSpan.FromMinutes(7));
@@ -33,6 +44,7 @@ public static class ComputeNodeDependencyInstaller
             deadline.CancelAfter(TimeSpan.FromMinutes(7));
         }
         async Task<bool> Current() => await authorize(ct);
+        async Task<bool> FinishTransfer() => (reporter == null || await reporter.FlushAsync(ct)) && await Current();
         async Task<ComputeGuestWireResult> Run(string script, int timeout = 30) => await ComputeGuestCommandClient.ExecuteAsync(connect,
             new(new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"npm:{operationId:N}:{sequence++}")).AsSpan(0, 16)),
                 "/bin/sh", "/var/lib/csweet-compute/work", ["-c", "set -eu\n" + script], timeout, 8192), "linux", ct);
@@ -52,6 +64,15 @@ public static class ComputeNodeDependencyInstaller
         }
         try
         {
+            if (ComputePackageProxy.ReviewRoot(command) is { } root)
+            {
+                var proxy = new ComputePackageProxy(dependencies, download ?? ((uri, stop) => DownloadAsync(http!, uri, stop)),
+                    authorize, async (bytes, _) => { await Progress(bytes); return true; });
+                if (!await proxy.WarmAsync(root, connect, Run, ct)) return new(ErrorCode: "dependency-cache-failed");
+                if (!await FinishTransfer()) return new(ErrorCode: "dependency-authority-denied");
+                return new(Command: await ComputeGuestCommandClient.ExecuteAsync(connect, command, "linux", ct));
+            }
+            // Custom guests without the SDK source archive still use fixed-offset writes.
             foreach (var package in dependencies.Packages)
             {
                 if (!await Current()) return new(ErrorCode: "dependency-authority-denied");
@@ -105,7 +126,7 @@ public static class ComputeNodeDependencyInstaller
                 }
                 if (!Passed(await Run($"printf '%s  {file}\\n' '{sha}' | sha512sum -c -\n"))) return new(ErrorCode: "dependency-integrity-failed");
             }
-            if (!await Current()) return new(ErrorCode: "dependency-authority-denied");
+            if (!await FinishTransfer()) return new(ErrorCode: "dependency-authority-denied");
             var populate = $"mkdir -p {dependencies.GuestDirectory}/cache\n";
             if (dependencies.Packages.Count > 0)
                 populate += $"docker run --rm --network=none -v {dependencies.GuestDirectory}:/deps csweet/node:22 sh -c 'npm cache add --offline --ignore-scripts --no-audit --no-fund --cache /deps/cache /deps/packages/*.tgz'\n";
@@ -113,6 +134,8 @@ public static class ComputeNodeDependencyInstaller
             if (!await Current()) return new(ErrorCode: "dependency-authority-denied");
             return new(Command: await ComputeGuestCommandClient.ExecuteAsync(connect, command, "linux", ct));
         }
+        catch (InvalidDataException error) when (error.Message is "dependency-size-limit" or "dependency-integrity-failed")
+        { return new(ErrorCode: error.Message); }
         catch (UnauthorizedAccessException) { return new(ErrorCode: "dependency-authority-denied"); }
         catch (Exception error) when (error is HttpRequestException or InvalidDataException or OverflowException ||
             error is OperationCanceledException && !token.IsCancellationRequested)

@@ -15,13 +15,15 @@ public sealed class ComputeRestoreProgressTests
         Assert.True(await progress.AdvanceAsync(18000, default));
         clock.Seconds += 2;
         Assert.True(await progress.AdvanceAsync(36000, default));
+        Assert.True(await progress.FlushAsync(default));
+        Assert.True(await progress.FlushAsync(default));
         clock.Seconds += 35;
         Assert.True(await progress.AdvanceAsync(36000, default));
         Assert.True(await progress.AdvanceAsync(18000, default));
         Assert.False(await progress.AdvanceAsync(ComputeNodeDependencies.MaximumTotalBytes + 1, default));
         Assert.True(await progress.AdvanceAsync(54000, default));
         Assert.Equal(new long[] {18000, 36000, 54000}, local);
-        Assert.Equal(new[] {18000, 54000}, remote);
+        Assert.Equal(new[] {18000, 36000, 54000}, remote);
     }
 
     private sealed class TestClock : TimeProvider
