@@ -24,11 +24,24 @@ internal sealed class ComputePackageProxy(ComputeNodeDependencies pins,
     private const int Segment = 4 * 1024 * 1024;
     private (string Path, int Offset, byte[] Bytes)? continuation;
 
-    internal static string? ReviewRoot(ComputeGuestCommand command)
+    internal sealed record Review(string Root, string Preflight);
+
+    internal static Review? IdentifyReview(ComputeGuestCommand command)
     {
         if (command is not { Executable: "/bin/sh", Arguments: ["-c", var script] }) return null;
+        var preflight = "";
+        if (!script.StartsWith("set -eu\ncd ", StringComparison.Ordinal))
+        {
+            // The preceding source assembly already pinned the tools. Only accept the complete
+            // canonical recheck, never search arbitrary shell text for a later directory change.
+            var digest = Regex.Match(script, @"\.csweet-tools-([a-f0-9]{64})'");
+            if (!digest.Success || command.WorkingDirectory != "/var/lib/csweet-compute/work") return null;
+            preflight = ComputeReviewTools.Preflight("sha256:" + digest.Groups[1].Value, first: false);
+            if (!script.StartsWith(preflight, StringComparison.Ordinal)) return null;
+            script = script[preflight.Length..];
+        }
         var match = Regex.Match(script, @"\Aset -eu\ncd (/var/lib/csweet-compute/work/review-[0-9a-f]{32}-[0-9a-f]{16})\n");
-        return match.Success ? match.Groups[1].Value : null;
+        return match.Success ? new(match.Groups[1].Value, preflight) : null;
     }
 
     private static void Remember(ComputeNodePackage pin, byte[] bytes)
@@ -98,13 +111,13 @@ internal sealed class ComputePackageProxy(ComputeNodeDependencies pins,
         continuation = end < bytes.Length ? (path, end, bytes) : null;
     }
 
-    internal async Task<bool> WarmAsync(string root, Func<CancellationToken, Task<Stream>> connect,
+    internal async Task<bool> WarmAsync(Review review, Func<CancellationToken, Task<Stream>> connect,
         Func<string, int, Task<ComputeGuestWireResult>> run, CancellationToken token)
     {
         if (!await authorize(token)) throw new UnauthorizedAccessException();
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         int port = RandomNumberGenerator.GetInt32(20000, 60000);
-        var job = run(GuestScript(root, pins.LockfileSha256, port, secret), 390);
+        var job = run(review.Preflight + GuestScript(review.Root, pins.LockfileSha256, port, secret), 390);
         try
         {
             // Each connection carries one bounded segment. A continuation is bound

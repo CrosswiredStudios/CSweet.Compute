@@ -70,8 +70,17 @@ public class PackageProxyTests
         var root = "/var/lib/csweet-compute/work/review-" + new string('b',32) + "-" + new string('d',16);
         var command = new ComputeGuestCommand(Guid.NewGuid(), "/bin/sh", "/var/lib/csweet-compute/work",
             ["-c", $"set -eu\ncd {root}\ninstall"], 30, 8192);
-        Assert.Equal(root, ComputePackageProxy.ReviewRoot(command));
-        Assert.Null(ComputePackageProxy.ReviewRoot(command with { Arguments = ["-c", $"set -eu\ncd {root}/other\ninstall"] }));
+        Assert.Equal(root, ComputePackageProxy.IdentifyReview(command)?.Root);
+        Assert.Null(ComputePackageProxy.IdentifyReview(command with { Arguments = ["-c", $"set -eu\ncd {root}/other\ninstall"] }));
+        var digest = "sha256:" + new string('e', 64);
+        var prefix = ComputeReviewTools.Preflight(digest, false);
+        ComputeGuestCommand Wrapped(string text) => command with { Arguments = ["-c", text + command.Arguments[1]] };
+        Assert.Equal(new ComputePackageProxy.Review(root, prefix), ComputePackageProxy.IdentifyReview(Wrapped(prefix)));
+        Assert.Null(ComputePackageProxy.IdentifyReview(Wrapped(prefix.Replace("is_symlink()", "is_dir()"))));
+        Assert.Null(ComputePackageProxy.IdentifyReview(Wrapped(prefix + "echo extra\n")));
+        Assert.Null(ComputePackageProxy.IdentifyReview(Wrapped(ComputeReviewTools.Preflight(digest, true))));
+        Assert.Null(ComputePackageProxy.IdentifyReview(Wrapped(prefix) with { WorkingDirectory = "/tmp" }));
+        Assert.Throws<ArgumentException>(() => ComputeReviewTools.Preflight("sha256:" + new string('z',64), false));
         var script = ComputePackageProxy.GuestScript(root, new string('a',64), 34000, "nonce");
         Assert.Contains("--network=none", script);
         Assert.Contains("--ignore-scripts", script);

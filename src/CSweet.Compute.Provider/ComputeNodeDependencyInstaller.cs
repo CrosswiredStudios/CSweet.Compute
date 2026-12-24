@@ -25,6 +25,12 @@ public static class ComputeNodeDependencyInstaller
         ComputeRestoreProgress reporter, CancellationToken token) =>
         ExecuteCoreAsync(input, command, operationId, connect, authorize, reporter.AdvanceAsync, token, null, reporter);
 
+    public static Task<ComputeWorkloadResult> ExecuteWithProgressAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
+        Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize,
+        ComputeRestoreProgress reporter, CancellationToken token, Func<Uri, CancellationToken, Task<byte[]>> download) =>
+        ExecuteCoreAsync(input, command, operationId, connect, authorize, reporter.AdvanceAsync, token,
+            download ?? throw new ArgumentNullException(nameof(download)), reporter);
+
     private static async Task<ComputeWorkloadResult> ExecuteCoreAsync(ComputeNodeDependencies input, ComputeGuestCommand command, Guid operationId,
         Func<CancellationToken, Task<Stream>> connect, Func<CancellationToken, Task<bool>> authorize,
         Func<long, CancellationToken, Task<bool>> verifiedProgress, CancellationToken token,
@@ -64,11 +70,11 @@ public static class ComputeNodeDependencyInstaller
         }
         try
         {
-            if (ComputePackageProxy.ReviewRoot(command) is { } root)
+            if (ComputePackageProxy.IdentifyReview(command) is { } review)
             {
                 var proxy = new ComputePackageProxy(dependencies, download ?? ((uri, stop) => DownloadAsync(http!, uri, stop)),
                     authorize, async (bytes, _) => { await Progress(bytes); return true; });
-                if (!await proxy.WarmAsync(root, connect, Run, ct)) return new(ErrorCode: "dependency-cache-failed");
+                if (!await proxy.WarmAsync(review, connect, Run, ct)) return new(ErrorCode: "dependency-cache-failed");
                 if (!await FinishTransfer()) return new(ErrorCode: "dependency-authority-denied");
                 return new(Command: await ComputeGuestCommandClient.ExecuteAsync(connect, command, "linux", ct));
             }
